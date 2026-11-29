@@ -1098,11 +1098,30 @@ def _format_period_report(title, start, end, aggregates, currency):
             lines.append(f"Unmatched : {data['count'] - data['matched']}")
         return "\n".join(lines)
 
+    total_cost = sum(bucket["cost"] for bucket in aggregates.values())
+    total_matched = sum(bucket["matched_amount"] for bucket in aggregates.values())
+    total_matched_count = sum(bucket["matched"] for bucket in aggregates.values())
+
+    def build_total():
+        lines = ["📈 <b>Overall ROI</b>"]
+        if total_cost > 0:
+            profit = total_matched - total_cost
+            percent = (total_matched / total_cost - 1) * 100
+            lines.append(f"Bought: {total_cost:.2f} {currency}")
+            lines.append(f"Matched sold: {total_matched:.2f} {currency}")
+            lines.append(f"Profit: {profit:+.2f} {currency}")
+            lines.append(f"ROI: {percent:+.1f}%")
+            lines.append(f"Matched transactions : {total_matched_count}")
+        else:
+            lines.append("ROI: n/a")
+        return "\n".join(lines)
+
     return "\n\n\n".join([
         header,
         build_section("💰", "CSFloat -> Steam", aggregates["deposit"]),
         build_section("💸", "Steam -> CSFloat", aggregates["withdrawal"]),
         build_section("💰", "CSFloat -> CSFloat", aggregates["withdrawal_csfloat"]),
+        build_total(),
     ])
 
 
