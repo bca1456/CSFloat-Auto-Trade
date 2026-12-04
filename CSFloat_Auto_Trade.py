@@ -240,7 +240,8 @@ CSFLOAT_SELL_FEE_PERCENT = 2.0                  # комиссия CSFloat пр�
 
 # Статистика по Steam: проверка баланса и истории рынка раз в N циклов
 STEAM_FINANCE_SYNC_EVERY_N_CYCLES = 5           # синхронизация финансов раз в N циклов
-STEAM_MARKET_HISTORY_PAGE_SIZE = 100            # размер страницы истории Steam-маркета
+STEAM_MARKET_HISTORY_PAGE_SIZE = 50             # размер первой страницы истории Steam-маркета
+STEAM_MARKET_HISTORY_FOLLOWUP_PAGE_SIZE = 25    # размер последующих страниц истории
 STEAM_MARKET_HISTORY_INITIAL_MAX_PAGES = 30     # страниц истории при первой синхронизации
 STEAM_MARKET_HISTORY_INCREMENTAL_MAX_PAGES = 5  # страниц истории при обычной синхронизации
 STEAM_HISTORY_LOOKBACK_DAYS = 365               # глубина истории Steam-маркета, дней
@@ -1311,25 +1312,54 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
 
 
 async def _fetch_raw_market_history_page(client, start, count):
-    response = await client.session.get(
-        STEAM_URL.MARKET / "myhistory",
-        params={"norender": 1, "start": start, "count": count},
-    )
-    if response.status == 400:
-        raise SessionExpired("Steam session expired")
-    response.raise_for_status()
-    return await response.json()
+    try:
+        response = await client.session.get(
+            STEAM_URL.MARKET / "actions",
+            params={
+                "q": "QueryMyHistory",
+                "qp": json.dumps([start, count], separators=(",", ":")),
+            },
+            headers={
+                "x-valve-request-type": "queryAction",
+                "Referer": str(STEAM_URL.MARKET / "history"),
+            },
+        )
+    except aiohttp.ClientResponseError as exc:
+        if exc.status == 400:
+            raise SessionExpired("Steam session expired") from exc
+        raise
+    payload = (await response.json()).get("data") or {}
+    if payload.get("eResult") != 1:
+        raise RuntimeError(f"Steam market history query failed (eResult={payload.get('eResult')})")
+    return payload
 
 
-def _raw_history_event_key(event, purchases):
-    listing_id = str(event.get("listingid"))
-    time_event = int(event.get("time_event") or 0)
+def _history_time(value):
+    try:
+        timestamp = int(value)
+    except (TypeError, ValueError):
+        return None
+    if timestamp > 10_000_000_000:
+        timestamp //= 1000
+    return datetime.fromtimestamp(timestamp)
+
+
+def _history_time_seconds(value):
+    try:
+        timestamp = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return timestamp // 1000 if timestamp > 10_000_000_000 else timestamp
+
+
+def _raw_history_event_key(event):
+    listing = event.get("listing") or {}
+    listing_id = str(listing.get("listingid"))
+    time_event = _history_time_seconds(event.get("time_event"))
     if int(event.get("event_type") or 0) == MarketHistoryEventType.LISTING_PURCHASED.value:
-        purchase = purchases.get(f"{listing_id}_{event.get('purchaseid')}")
-        if isinstance(purchase, dict):
-            new_id = (purchase.get("asset") or {}).get("new_id")
-            if new_id is not None:
-                return f"p:{new_id}:{time_event}"
+        new_id = (listing.get("asset") or {}).get("id")
+        if new_id is not None:
+            return f"p:{new_id}:{time_event}"
     return f"s:{listing_id}:{time_event}"
 
 
@@ -1340,95 +1370,62 @@ def _currency_from_id(value):
         return None
 
 
-def _parse_raw_history_events(merged):
-    purchases = merged.get("purchases") or {}
-    listings = merged.get("listings") or {}
-
-    asset_names = {}
-    for app_data in (merged.get("assets") or {}).values():
-        for context_data in (app_data or {}).values():
-            for asset in (context_data or {}).values():
-                name = asset.get("market_hash_name") or asset.get("name")
-                if not name:
-                    continue
-                for key in ("id", "unowned_id", "new_id"):
-                    value = asset.get(key)
-                    if value is not None:
-                        asset_names[str(value)] = name
-
+def _parse_raw_history_events(raw_events):
     events = []
-    for raw_event in merged.get("events") or []:
+    for raw_event in raw_events or ():
         try:
             event_type = MarketHistoryEventType(int(raw_event.get("event_type")))
         except (TypeError, ValueError):
             continue
-        listing_id = str(raw_event.get("listingid"))
-        purchase_id = raw_event.get("purchaseid")
-        time_event = (
-            datetime.fromtimestamp(int(raw_event["time_event"]))
-            if raw_event.get("time_event") else None
-        )
+        time_event = _history_time(raw_event.get("time_event"))
         if time_event is None:
             continue
 
-        purchase = purchases.get(f"{listing_id}_{purchase_id}") if purchase_id else None
-        listing_data = listings.get(listing_id)
+        listing_data = raw_event.get("listing") or {}
+        asset = listing_data.get("asset") or {}
+        description = raw_event.get("description") or {}
+        purchase = raw_event.get("purchase") or {}
 
-        if isinstance(purchase, dict):
-            asset = purchase.get("asset") or {}
-            name = (
-                asset_names.get(str(asset.get("id")))
-                or asset_names.get(str(asset.get("new_id")))
-                or "unknown item"
-            )
-            item = SimpleNamespace(
-                description=SimpleNamespace(market_hash_name=name),
-                new_asset_id=int(asset["new_id"]) if asset.get("new_id") else None,
-                asset_id=int(asset["id"]) if asset.get("id") else None,
-            )
-            listing = SimpleNamespace(
-                id=int(listing_id),
-                item=item,
-                currency=_currency_from_id(purchase.get("currencyid")),
-                received_currency=_currency_from_id(purchase.get("received_currencyid")),
-                paid_amount=int(purchase.get("paid_amount") or 0),
-                paid_fee=int(purchase.get("paid_fee") or 0),
-                received_amount=(
-                    int(purchase["received_amount"])
-                    if purchase.get("received_amount") is not None else None
-                ),
-                time_sold=(
-                    datetime.fromtimestamp(int(purchase["time_sold"]))
-                    if purchase.get("time_sold") else time_event
-                ),
-                price=None,
-                fee=None,
-                original_price=None,
-            )
-        elif isinstance(listing_data, dict):
-            asset = listing_data.get("asset") or {}
-            name = asset_names.get(str(asset.get("id"))) or "unknown item"
-            item = SimpleNamespace(
-                description=SimpleNamespace(market_hash_name=name),
-                new_asset_id=None,
-                asset_id=int(asset["id"]) if asset.get("id") else None,
-            )
-            listing = SimpleNamespace(
-                id=int(listing_id),
-                item=item,
-                currency=_currency_from_id(listing_data.get("currencyid")),
-                received_currency=None,
-                paid_amount=None,
-                paid_fee=None,
-                received_amount=None,
-                time_sold=time_event,
-                price=int(listing_data.get("price") or 0),
-                fee=int(listing_data.get("fee") or 0),
-                original_price=int(listing_data.get("original_price") or 0),
-            )
-        else:
-            continue
+        name = description.get("market_hash_name") or description.get("name") or "unknown item"
+        asset_id = int(asset["id"]) if asset.get("id") is not None else None
+        new_asset_id = None
+        if event_type == MarketHistoryEventType.LISTING_PURCHASED:
+            new_asset_id = asset_id
+            if asset.get("unowned_id") is not None:
+                asset_id = int(asset["unowned_id"])
 
+        item = SimpleNamespace(
+            description=SimpleNamespace(market_hash_name=name),
+            new_asset_id=new_asset_id,
+            asset_id=asset_id,
+        )
+        paid_amount = (
+            int(purchase["paid_amount"])
+            if purchase.get("paid_amount") is not None else None
+        )
+        paid_fee = (
+            int(purchase["paid_fee"])
+            if purchase.get("paid_fee") is not None else None
+        )
+        if paid_fee is not None:
+            paid_fee += int(purchase.get("added_tax") or 0)
+        received_amount = (
+            int(purchase["received_amount"])
+            if purchase.get("received_amount") is not None else None
+        )
+        listing = SimpleNamespace(
+            id=int(listing_data["listingid"]) if listing_data.get("listingid") else None,
+            item=item,
+            currency=_currency_from_id(purchase.get("currencyid")),
+            received_currency=_currency_from_id(purchase.get("received_currencyid")),
+            paid_amount=paid_amount,
+            paid_fee=paid_fee,
+            received_amount=received_amount,
+            time_sold=time_event,
+            price=None,
+            fee=None,
+            original_price=None,
+        )
         events.append(SimpleNamespace(type=event_type, time_event=time_event, listing=listing))
 
     return events
@@ -1437,16 +1434,15 @@ def _parse_raw_history_events(merged):
 async def _load_market_history_events(client, max_pages, state, last_sync, stop_before):
     seen_order = [str(key) for key in state.get("seen_event_keys", [])]
     seen = set(seen_order)
-    merged = {"assets": {}, "events": [], "listings": {}, "purchases": {}}
+    raw_events = []
     history_ok = False
+    start = 0
+    count = STEAM_MARKET_HISTORY_PAGE_SIZE
 
     for page in range(max_pages):
-        start = page * STEAM_MARKET_HISTORY_PAGE_SIZE
         try:
             data = await steam_api_call(
-                lambda s=start: _fetch_raw_market_history_page(
-                    client, s, STEAM_MARKET_HISTORY_PAGE_SIZE
-                ),
+                lambda s=start, c=count: _fetch_raw_market_history_page(client, s, c),
                 client=client,
             )
         except Exception as e:
@@ -1459,44 +1455,38 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
             break
         history_ok = True
 
-        for app_id, app_data in (data.get("assets") or {}).items():
-            app_bucket = merged["assets"].setdefault(str(app_id), {})
-            for context_id, context_data in (app_data or {}).items():
-                context_bucket = app_bucket.setdefault(str(context_id), {})
-                for asset_id, asset in (context_data or {}).items():
-                    context_bucket[str(asset_id)] = asset
+        page_events = [event for event in (data.get("rgEvents") or []) if isinstance(event, dict)]
+        raw_events.extend(page_events)
 
-        page_events = data.get("events") or []
-        merged["events"].extend(page_events)
-        merged["listings"].update(data.get("listings") or {})
-        merged["purchases"].update(data.get("purchases") or {})
-
-        page_keys = [_raw_history_event_key(event, merged["purchases"]) for event in page_events]
+        page_keys = [_raw_history_event_key(event) for event in page_events]
         page_has_new = any(key not in seen for key in page_keys)
         for key in page_keys:
             if key not in seen:
                 seen.add(key)
                 seen_order.append(key)
 
-        if len(page_events) < STEAM_MARKET_HISTORY_PAGE_SIZE:
+        if not data.get("bMore") or len(page_events) < count:
             break
         if last_sync is not None and not page_has_new:
             break
         page_oldest = min(
             (
-                datetime.fromtimestamp(int(event["time_event"]))
-                for event in page_events
-                if event.get("time_event")
+                event_time
+                for event_time in (_history_time(event.get("time_event")) for event in page_events)
+                if event_time is not None
             ),
             default=None,
         )
         if page_oldest is not None and page_oldest < stop_before:
             break
 
-    if not merged["events"]:
+        start += count
+        count = STEAM_MARKET_HISTORY_FOLLOWUP_PAGE_SIZE
+
+    if not raw_events:
         return seen_order, [], history_ok
 
-    events = _parse_raw_history_events(merged)
+    events = _parse_raw_history_events(raw_events)
     return seen_order, events, history_ok
 
 
