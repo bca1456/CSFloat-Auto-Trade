@@ -1450,7 +1450,12 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
                 client=client,
             )
         except Exception as e:
-            logger.warning(f"Steam finance: market history page {page} failed: {e}")
+            if getattr(e, "status", None) == 404:
+                logger.info(
+                    f"Steam finance: market history page {page} unavailable (404); will retry on next sync"
+                )
+            else:
+                logger.warning(f"Steam finance: market history page {page} failed: {e}")
             break
         history_ok = True
 
@@ -1529,17 +1534,27 @@ async def sync_steam_finance(client: SteamClient):
         last_sync = None
 
     now = datetime.now()
-    max_pages = (
-        STEAM_MARKET_HISTORY_INITIAL_MAX_PAGES if last_sync is None
-        else STEAM_MARKET_HISTORY_INCREMENTAL_MAX_PAGES
-    )
-    stop_before = now - timedelta(days=STEAM_HISTORY_LOOKBACK_DAYS)
-    if last_sync is not None:
-        stop_before = max(stop_before, last_sync - timedelta(days=1))
+    # Историю рынка запрашиваем только при первой синхронизации или когда
+    # изменился баланс. Так мы не дёргаем Steam без необходимости и не упираемся
+    # в лимиты/404, когда новых покупок или продаж заведомо не было.
+    pending_history = bool(state.get("history_pending"))
+    need_history = last_sync is None or balance_changed or pending_history
+    if need_history:
+        max_pages = (
+            STEAM_MARKET_HISTORY_INITIAL_MAX_PAGES if last_sync is None
+            else STEAM_MARKET_HISTORY_INCREMENTAL_MAX_PAGES
+        )
+        stop_before = now - timedelta(days=STEAM_HISTORY_LOOKBACK_DAYS)
+        if last_sync is not None:
+            stop_before = max(stop_before, last_sync - timedelta(days=1))
 
-    seen_order, events, history_ok = await _load_market_history_events(
-        client, max_pages, state, last_sync, stop_before
-    )
+        seen_order, events, history_ok = await _load_market_history_events(
+            client, max_pages, state, last_sync, stop_before
+        )
+    else:
+        seen_order = [str(key) for key in state.get("seen_event_keys", [])]
+        events = []
+        history_ok = True
 
     purchases = state.get("purchases", {})
     sale_cache = state.get("sale_events", {})
@@ -1683,6 +1698,12 @@ async def sync_steam_finance(client: SteamClient):
     _prune_finance_ledger(state, now)
     if history_ok:
         state["last_sync_at"] = now.isoformat(timespec="seconds")
+    if balance_changed and not history_ok:
+        # Баланс изменился, но историю получить не удалось — повторим при
+        # следующей синхронизации, даже если баланс больше не изменится.
+        state["history_pending"] = True
+    elif history_ok:
+        state.pop("history_pending", None)
     _save_steam_finance_state(state)
     logger.info(
         f"Steam finance synced: balance={balance / 100:.2f} {wallet_currency}, "
