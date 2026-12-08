@@ -702,6 +702,36 @@ def _parse_iso_datetime(value):
     return parsed
 
 
+def _format_duration_minutes(delta):
+    if delta is None:
+        return None
+    total_minutes = int(delta.total_seconds() // 60)
+    if total_minutes < 0:
+        return None
+    days, rem = divmod(total_minutes, 1440)
+    hours, minutes = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _listing_on_sale_text(listed_at, sold_at):
+    if listed_at is None or sold_at is None:
+        return None
+    return _format_duration_minutes(sold_at - listed_at)
+
+
+def _trade_listing_time(trade):
+    if not isinstance(trade, dict):
+        return None
+    contract = trade.get("contract")
+    if not isinstance(contract, dict):
+        return None
+    return _parse_iso_datetime(contract.get("created_at"))
+
+
 def ensure_reporting_baseline():
     state = _load_steam_finance_state()
     if state.get("reporting_since"):
@@ -1206,7 +1236,8 @@ def _mark_withdrawal_reported(state, trade_id, item_name, sale_price_text, asset
     _save_steam_finance_state(state)
 
 
-async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_id, sale_time=None):
+async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_id, sale_time=None,
+                                    listing_time=None):
     state = _load_steam_finance_state()
     trade_key = str(trade_id)
     reported = state.setdefault("reported_withdrawals", {})
@@ -1236,6 +1267,9 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
         _tg_field("📦 Item", item_name),
         _tg_field("🔗 Trade", trade_id, mono=True),
     ]
+    on_sale_text = _listing_on_sale_text(listing_time, sale_time)
+    if on_sale_text:
+        lines.append(_tg_field("⏳ Time on sale", on_sale_text))
 
     if purchase:
         steam_paid = int(purchase.get("paid") or 0) / 100
@@ -1867,6 +1901,7 @@ async def seller_pending_should_hold_without_resend(client: SteamClient, trade: 
         "sale_price": sale_price,
         "asset_id": str(asset_id_int),
         "buyer_id": str(buyer_id),
+        "listing_time": entry.get("listing_time") or (trade.get("contract") or {}).get("created_at"),
         "csfloat_state": trade_state or "unknown",
         "last_checked_at": now_iso,
     }
@@ -1890,6 +1925,7 @@ async def seller_pending_should_hold_without_resend(client: SteamClient, trade: 
                 await report_csfloat_withdrawal(
                     trade_id, item_name, sale_price, asset_id_int,
                     sale_time=_parse_iso_datetime(entry.get("sent_at")),
+                    listing_time=_parse_iso_datetime(entry.get("listing_time")),
                 )
             except Exception as e:
                 logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
@@ -2330,7 +2366,8 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                         trade.get("accepted_at") or trade.get("created_at")
                     )
                     await report_csfloat_withdrawal(
-                        trade_id, item_name, sale_price, asset_id, sale_time=sale_time
+                        trade_id, item_name, sale_price, asset_id, sale_time=sale_time,
+                        listing_time=_trade_listing_time(trade),
                     )
                 except Exception as e:
                     logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
@@ -2432,6 +2469,7 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 "steam_offer_status": existing_offer_status.name,
                 "last_checked_at": datetime.now().isoformat(timespec="seconds"),
                 "sent_at": datetime.now().isoformat(timespec="seconds"),
+                "listing_time": trade.get("contract", {}).get("created_at"),
                 "resend_attempts": resend_attempts,
                 "note": "Оффер уже отправлялся ранее; ждём verified на CSFloat",
             })
@@ -2460,6 +2498,8 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 send_success = True
                 sent_offer_id = int(offer_id)
                 logger.info(f"Trade {trade_id}: отправка подтверждена для '{item_name}' за {sale_price}.")
+                listing_time = _trade_listing_time(trade)
+                sold_at = _parse_iso_datetime(trade.get("created_at") or trade.get("accepted_at"))
                 message_lines = [
                     "💸 <b>CSFloat sale sent</b>",
                     "",
@@ -2467,6 +2507,9 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                     _tg_field("📦 Item", item_name),
                     _tg_field("🏷️ Price", sale_price),
                 ]
+                on_sale_text = _listing_on_sale_text(listing_time, sold_at)
+                if on_sale_text:
+                    message_lines.append(_tg_field("⏳ Time on sale", on_sale_text))
                 details, finance_state, matched_buyer = _steam_purchase_report_lines(
                     sale_price, asset_id
                 )
@@ -2505,6 +2548,7 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 "asset_id": str(asset_id), "buyer_id": str(buyer_id),
                 "steam_offer_id": sent_offer_id,
                 "sent_at": datetime.now().isoformat(timespec="seconds"),
+                "listing_time": trade.get("contract", {}).get("created_at"),
                 "csfloat_state": trade_state or "unknown",
                 "steam_offer_status": "CONFIRMATION_NEED",
                 "resend_attempts": resend_attempts,
