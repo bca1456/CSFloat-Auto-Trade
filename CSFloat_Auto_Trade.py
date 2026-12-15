@@ -1640,7 +1640,7 @@ async def sync_steam_finance(client: SteamClient):
         processed.add(key)
         processed_order.append(key)
 
-    if balance_changed and history_ok:
+    if (balance_changed or pending_history) and history_ok:
         purchases_log = load_buyer_purchases_log()
         cutoff = now - timedelta(days=STEAM_SALE_REPORT_WINDOW_DAYS)
         baseline = _parse_iso_datetime(state.get("reporting_since"))
