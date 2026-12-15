@@ -339,8 +339,8 @@ async def steam_api_call(awaitable_factory, *, client=None):
             except Exception as exc:
                 error_text = str(exc).lower()
                 if getattr(exc, "status", None) == 429 or "429" in error_text or "rate limited" in error_text or "rate limit" in error_text:
-                    _set_steam_backoff()
-                    raise SteamRateLimited(f"Steam rate limited; cooldown {STEAM_RATE_LIMIT_BACKOFF_SEC}s") from exc
+                    cooldown = _set_steam_backoff(exc)
+                    raise SteamRateLimited(f"Steam rate limited; cooldown {int(cooldown)}s") from exc
                 if attempt == 0 and client is not None and _is_auth_error(exc):
                     if await _reauthenticate(client):
                         _steam_last_api_call = time.monotonic()
@@ -350,12 +350,37 @@ async def steam_api_call(awaitable_factory, *, client=None):
             return result
 
 
-def _set_steam_backoff():
+def _steam_retry_delay(exc, default):
+    headers = getattr(exc, "headers", None) or {}
+    try:
+        value = headers.get("Retry-After")
+    except AttributeError:
+        value = None
+    if value:
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            pass
+    try:
+        reset = headers.get("X-RateLimit-Reset")
+    except AttributeError:
+        reset = None
+    if reset:
+        try:
+            return max(0.0, float(reset) - time.time())
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def _set_steam_backoff(exc=None) -> float:
     global _steam_backoff_until
-    backoff = with_jitter(STEAM_RATE_LIMIT_BACKOFF_SEC, 0.15)
+    delay = _steam_retry_delay(exc, STEAM_RATE_LIMIT_BACKOFF_SEC)
+    backoff = with_jitter(delay, 0.15)
     _steam_backoff_until = max(_steam_backoff_until, time.monotonic() + backoff)
     until = datetime.fromtimestamp(time.time() + backoff).isoformat(timespec="seconds")
     _atomic_write_json(STEAM_BACKOFF_FILE, {"until": until})
+    return backoff
 
 
 def _set_steam_auth_backoff():
@@ -1356,6 +1381,12 @@ async def _fetch_raw_market_history_page(client, start, count):
             headers={
                 "x-valve-request-type": "queryAction",
                 "Referer": str(STEAM_URL.MARKET / "history"),
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Accept-Language": "en-US,en;q=0.9",
+                "X-Requested-With": "XMLHttpRequest",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
             },
         )
     except aiohttp.ClientResponseError as exc:
@@ -1366,6 +1397,137 @@ async def _fetch_raw_market_history_page(client, start, count):
     if payload.get("eResult") != 1:
         raise RuntimeError(f"Steam market history query failed (eResult={payload.get('eResult')})")
     return payload
+
+
+def _legacy_market_asset(assets, appid, contextid, assetid):
+    try:
+        return assets[str(appid)][str(contextid)][str(assetid)] or {}
+    except (KeyError, TypeError):
+        return {}
+
+
+def _convert_legacy_market_history(payload, start):
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise RuntimeError("Steam legacy market history returned unsuccessful response.")
+    assets = payload.get("assets") or {}
+    listings = payload.get("listings") or {}
+    purchases = payload.get("purchases") or {}
+    raw_events = []
+    for event in payload.get("events") or ():
+        if not isinstance(event, dict):
+            continue
+        try:
+            event_type = int(event.get("event_type") or 0)
+            time_event = int(event.get("time_event") or 0)
+        except (TypeError, ValueError):
+            continue
+        listing_id = str(event.get("listingid") or "")
+        purchase_id = str(event.get("purchaseid") or "")
+        listing = listings.get(listing_id) or {}
+        purchase = (
+            purchases.get(f"{listing_id}_{purchase_id}")
+            or purchases.get(purchase_id)
+            or {}
+        )
+        listing_asset = listing.get("asset") or {}
+        purchase_asset = purchase.get("asset") or {}
+        appid = listing_asset.get("appid") or purchase_asset.get("appid")
+        contextid = (
+            listing_asset.get("contextid")
+            or purchase_asset.get("contextid")
+            or "2"
+        )
+        asset_id = listing_asset.get("id")
+        new_asset_id = purchase_asset.get("new_id") or purchase_asset.get("id")
+        description = _legacy_market_asset(assets, appid, contextid, asset_id)
+        if not description.get("market_hash_name"):
+            description = _legacy_market_asset(assets, appid, contextid, new_asset_id)
+        name = (
+            description.get("market_hash_name")
+            or description.get("market_name")
+            or "unknown item"
+        )
+        asset = {"appid": appid, "contextid": contextid}
+        if event_type == MarketHistoryEventType.LISTING_PURCHASED.value:
+            asset["id"] = new_asset_id if new_asset_id is not None else asset_id
+            if asset_id is not None:
+                asset["unowned_id"] = asset_id
+        else:
+            asset["id"] = asset_id
+        raw_events.append({
+            "event_type": event_type,
+            "time_event": time_event,
+            "listing": {
+                "listingid": listing_id,
+                "asset": asset,
+                "original_price": listing.get("original_price"),
+                "price": listing.get("price"),
+                "currencyid": listing.get("currencyid"),
+            },
+            "description": {
+                "appid": appid,
+                "market_hash_name": name,
+            },
+            "purchase": {
+                "purchaseid": purchase.get("purchaseid") or purchase_id or None,
+                "paid_amount": purchase.get("paid_amount"),
+                "paid_fee": purchase.get("paid_fee"),
+                "added_tax": purchase.get("added_tax"),
+                "received_amount": purchase.get("received_amount"),
+                "currencyid": purchase.get("currencyid"),
+                "received_currencyid": purchase.get("received_currencyid"),
+            },
+        })
+    try:
+        total = int(payload.get("total_count") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    return {
+        "rgEvents": raw_events,
+        "bMore": bool(total and start + len(raw_events) < total),
+    }
+
+
+async def _fetch_legacy_market_history_page(client, start, count):
+    response = await client.session.get(
+        STEAM_URL.MARKET / "myhistory",
+        params={"norender": "1", "start": str(start), "count": str(count)},
+        headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "en-US,en;q=0.9",
+            "X-Requested-With": "XMLHttpRequest",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+            "Referer": str(STEAM_URL.MARKET / "history"),
+        },
+    )
+    payload = await response.json(content_type=None)
+    return _convert_legacy_market_history(payload, start)
+
+
+async def _fetch_steam_history_page(client, start, count):
+    if getattr(client, "_use_legacy_history", False):
+        try:
+            return await _fetch_legacy_market_history_page(client, start, count)
+        except Exception as legacy_exc:
+            logger.warning(f"Steam legacy /market/myhistory failed: {legacy_exc}")
+            client._use_legacy_history = False
+    try:
+        return await _fetch_raw_market_history_page(client, start, count)
+    except aiohttp.ClientResponseError as exc:
+        if exc.status != 429:
+            raise
+        try:
+            payload = await _fetch_legacy_market_history_page(client, start, count)
+        except Exception as legacy_exc:
+            logger.warning(
+                f"Steam 429 on /market/actions; legacy /market/myhistory failed: {legacy_exc}"
+            )
+            raise exc
+        client._use_legacy_history = True
+        logger.info("Steam market history switched to legacy /market/myhistory endpoint")
+        return payload
 
 
 def _history_time(value):
@@ -1465,18 +1627,34 @@ def _parse_raw_history_events(raw_events):
     return events
 
 
+def _unpack_history_page(payload, start):
+    if "rgItems" in payload:
+        entries = payload.get("rgItems") or []
+        try:
+            total = int(payload.get("cTotal") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        more = start + len(entries) < total
+    else:
+        entries = payload.get("rgEvents") or []
+        more = bool(payload.get("bMore"))
+    entries = [entry for entry in entries if isinstance(entry, dict)]
+    return entries, more and bool(entries)
+
+
 async def _load_market_history_events(client, max_pages, state, last_sync, stop_before):
-    seen_order = [str(key) for key in state.get("seen_event_keys", [])]
+    original_seen_order = [str(key) for key in state.get("seen_event_keys", [])]
+    seen_order = list(original_seen_order)
     seen = set(seen_order)
     raw_events = []
-    history_ok = False
+    history_complete = False
     start = 0
     count = STEAM_MARKET_HISTORY_PAGE_SIZE
 
     for page in range(max_pages):
         try:
             data = await steam_api_call(
-                lambda s=start, c=count: _fetch_raw_market_history_page(client, s, c),
+                lambda s=start, c=count: _fetch_steam_history_page(client, s, c),
                 client=client,
             )
         except Exception as e:
@@ -1487,9 +1665,11 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
             else:
                 logger.warning(f"Steam finance: market history page {page} failed: {e}")
             break
-        history_ok = True
 
-        page_events = [event for event in (data.get("rgEvents") or []) if isinstance(event, dict)]
+        page_events, has_more = _unpack_history_page(data, start)
+        if not page_events:
+            history_complete = True
+            break
         raw_events.extend(page_events)
 
         page_keys = [_raw_history_event_key(event) for event in page_events]
@@ -1499,9 +1679,11 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
                 seen.add(key)
                 seen_order.append(key)
 
-        if not data.get("bMore") or len(page_events) < count:
+        if not has_more or len(page_events) < count:
+            history_complete = True
             break
         if last_sync is not None and not page_has_new:
+            history_complete = True
             break
         page_oldest = min(
             (
@@ -1512,16 +1694,21 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
             default=None,
         )
         if page_oldest is not None and page_oldest < stop_before:
+            history_complete = True
             break
 
         start += count
         count = STEAM_MARKET_HISTORY_FOLLOWUP_PAGE_SIZE
+    else:
+        history_complete = True
 
+    if not history_complete:
+        seen_order = original_seen_order
     if not raw_events:
-        return seen_order, [], history_ok
+        return seen_order, [], history_complete
 
     events = _parse_raw_history_events(raw_events)
-    return seen_order, events, history_ok
+    return seen_order, events, history_complete
 
 
 async def sync_steam_finance(client: SteamClient):
