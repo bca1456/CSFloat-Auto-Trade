@@ -1711,21 +1711,21 @@ async def _load_market_history_events(client, max_pages, state, last_sync, stop_
     return seen_order, events, history_complete
 
 
-async def sync_steam_finance(client: SteamClient):
+async def sync_steam_finance(client: SteamClient) -> bool:
     state = _load_steam_finance_state()
     _migrate_steam_finance_state(state)
     try:
         wallet = await steam_api_call(lambda: client.get_wallet_info(), client=client)
     except Exception as e:
         logger.warning(f"Steam finance: wallet info unavailable: {e}")
-        return
+        return False
     try:
         balance = int(wallet.get("wallet_balance"))
         delayed_balance = int(wallet.get("wallet_delayed_balance") or 0)
         wallet_currency = Currency(int(wallet.get("wallet_currency"))).name
     except (TypeError, ValueError, KeyError):
         logger.warning("Steam finance: unexpected wallet info format")
-        return
+        return False
 
     old_balance = state.get("wallet_balance")
     old_delayed_balance = state.get("wallet_delayed_balance")
@@ -1909,9 +1909,7 @@ async def sync_steam_finance(client: SteamClient):
     _prune_finance_ledger(state, now)
     if history_ok:
         state["last_sync_at"] = now.isoformat(timespec="seconds")
-    if balance_changed and not history_ok:
-        # Баланс изменился, но историю получить не удалось — повторим при
-        # следующей синхронизации, даже если баланс больше не изменится.
+    if need_history and not history_ok:
         state["history_pending"] = True
     elif history_ok:
         state.pop("history_pending", None)
@@ -1922,6 +1920,7 @@ async def sync_steam_finance(client: SteamClient):
         f"total={total_balance / 100:.2f} {wallet_currency}, "
         f"indexed purchases={len(purchases)}, wallet_changed={balance_changed}"
     )
+    return not state.get("history_pending")
 
 
 
@@ -2852,8 +2851,9 @@ async def main():
     await send_telegram_notification("🚀 <b>Auto-Trade bot started</b>", parse_mode="HTML")
 
     try:
-        await sync_steam_finance(client)
+        finance_sync_pending = not await sync_steam_finance(client)
     except Exception as e:
+        finance_sync_pending = True
         logger.warning(f"Initial Steam finance sync failed: {e}")
 
     ensure_finance_ledger()
@@ -2873,10 +2873,11 @@ async def main():
                     save_processed_trades(processed_trades)
                 except Exception as e:
                     logger.error(f"Trade pass failed; bot will retry after {CHECK_INTERVAL_MINUTES} min: {e}")
-                if cycle % STEAM_FINANCE_SYNC_EVERY_N_CYCLES == 0:
+                if cycle % STEAM_FINANCE_SYNC_EVERY_N_CYCLES == 0 or finance_sync_pending:
                     try:
-                        await sync_steam_finance(client)
+                        finance_sync_pending = not await sync_steam_finance(client)
                     except Exception as e:
+                        finance_sync_pending = True
                         logger.warning(f"Steam finance sync failed: {e}")
                 try:
                     await maybe_send_scheduled_reports()
