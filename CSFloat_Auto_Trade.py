@@ -2483,10 +2483,23 @@ async def confirm_offers_via_asf(expected_count=None, max_retries=3, retry_delay
                     result = data.get("Result", "")
                     match = re.search(r"Successfully handled (\d+) confirmations", str(result))
                     handled = int(match.group(1)) if match else 0
-                    if handled >= needed:
-                        logger.info(f"ASF confirmed {handled}/{needed} offer(s)")
+                    if handled >= 1:
+                        logger.info(
+                            f"ASF confirmed {handled} confirmation(s) "
+                            f"(tracked as CONFIRMATION_NEED: {needed})"
+                        )
                         return True
-                    logger.warning(f"ASF handled {handled}/{needed} confirmations (attempt {attempt}/{max_retries})")
+                    if attempt < max_retries:
+                        logger.warning(
+                            f"ASF handled 0 confirmations (attempt {attempt}/{max_retries}); retrying"
+                        )
+                        await asyncio.sleep(with_jitter(retry_delay))
+                        continue
+                    logger.info(
+                        f"ASF handled 0 confirmations; nothing left to confirm "
+                        f"(tracked as CONFIRMATION_NEED: {needed})"
+                    )
+                    return True
         except Exception as e:
             logger.warning(f"ASF confirmation failed (attempt {attempt}/{max_retries}): {e}")
         if attempt < max_retries:
@@ -2632,6 +2645,7 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
         # Мы продавец
         send_success = False
         sent_offer_id = None
+        sent_offer_status = "CONFIRMATION_NEED"
 
         if not trade.get("accepted_at"):
             logger.info(f"Accepting CSFloat trade {trade_id} ({item_name}, {sale_price})...")
@@ -2647,6 +2661,9 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
         if existing_offer_id:
             send_success = True
             sent_offer_id = int(existing_offer_id)
+            sent_offer_status = (
+                existing_offer_status.name if existing_offer_status else "CONFIRMATION_NEED"
+            )
             upsert_seller_pending_verification({
                 "trade_id": str(trade_id), "item_name": item_name, "sale_price": sale_price,
                 "asset_id": str(asset_id), "buyer_id": str(buyer_id),
@@ -2720,12 +2737,17 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                         _mark_csfloat_purchase_sold(matched_buyer, trade_id)
             else:
                 try:
-                    existing_offer_id, _ = await detect_existing_sent_offer_for_trade(client, bid, int(asset_id))
+                    existing_offer_id, existing_offer_status = await detect_existing_sent_offer_for_trade(
+                        client, bid, int(asset_id)
+                    )
                 except Exception:
-                    existing_offer_id = None
+                    existing_offer_id, existing_offer_status = None, None
                 if existing_offer_id:
                     send_success = True
                     sent_offer_id = int(existing_offer_id)
+                    sent_offer_status = (
+                        existing_offer_status.name if existing_offer_status else "CONFIRMATION_NEED"
+                    )
         if send_success:
             _mark_processed(processed_trades, trade_id)
             stats["seller_sent"] += 1
@@ -2736,7 +2758,7 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 "sent_at": datetime.now().isoformat(timespec="seconds"),
                 "listing_time": trade.get("contract", {}).get("created_at"),
                 "csfloat_state": trade_state or "unknown",
-                "steam_offer_status": "CONFIRMATION_NEED",
+                "steam_offer_status": sent_offer_status,
                 "resend_attempts": resend_attempts,
                 "last_checked_at": datetime.now().isoformat(timespec="seconds"),
                 "note": "Оффер создан, требуется подтверждение через ASF",
@@ -2752,24 +2774,29 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
             stats["failed"] += 1
 
     pending_all = load_seller_pending_verification_log()
+    pending_entries_to_confirm = []
     offers_to_confirm = []
     for entry in pending_all:
+        if not isinstance(entry, dict):
+            continue
         if entry.get("steam_offer_status") == "CONFIRMATION_NEED" and entry.get("steam_offer_id"):
             oid = entry["steam_offer_id"]
+            pending_entries_to_confirm.append(entry)
             if oid not in offers_to_confirm:
                 offers_to_confirm.append(oid)
 
     if offers_to_confirm:
         logger.info(f"Confirming {len(offers_to_confirm)} Steam offer(s) through ASF...")
         if await confirm_offers_via_asf(expected_count=len(offers_to_confirm)):
-            for oid in offers_to_confirm:
-                for entry in pending_all:
-                    if entry.get("steam_offer_id") == oid:
-                        entry["steam_offer_status"] = "ACTIVE"
-                        entry["note"] = "Confirmed through ASF; waiting for buyer"
-                        entry["last_confirmed_at"] = datetime.now().isoformat(timespec="seconds")
-                        upsert_seller_pending_verification(entry)
-                        break
+            for entry in pending_entries_to_confirm:
+                try:
+                    await seller_pending_should_hold_without_resend(
+                        client, _synthetic_trade_from_pending_entry(entry), entry, offer_cache
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Post-ASF status sync failed for trade {entry.get('trade_id')}: {e}"
+                    )
 
     logger.info(
         f"Trade pass summary: total={stats['total']}, sent={stats['seller_sent']}, "
