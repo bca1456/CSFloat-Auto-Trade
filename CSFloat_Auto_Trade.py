@@ -2701,25 +2701,27 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 send_success = True
                 sent_offer_id = int(offer_id)
                 logger.info(f"Trade {trade_id}: отправка подтверждена для '{item_name}' за {sale_price}.")
-                listing_time = _trade_listing_time(trade)
-                sold_at = _parse_iso_datetime(trade.get("created_at") or trade.get("accepted_at"))
-                message_lines = [
-                    "💸 <b>CSFloat sale sent</b>",
-                    "",
-                    _tg_field("🔗 Trade", trade_id, mono=True),
-                    _tg_field("📦 Item", item_name),
-                    _tg_field("🏷️ Price", sale_price),
-                ]
-                on_sale_text = _listing_on_sale_text(listing_time, sold_at)
-                if on_sale_text:
-                    message_lines.append(_tg_field("⏳ Time on sale", on_sale_text))
-                details, finance_state, matched_buyer = _steam_purchase_report_lines(
-                    sale_price, asset_id
-                )
-                if details:
-                    message_lines.extend(details)
-                await send_telegram_notification("\n".join(message_lines), parse_mode="HTML")
-                if details:
+                finance_state = _load_steam_finance_state()
+                already_reported = str(trade_id) in (finance_state.get("reported_withdrawals") or {})
+                if not already_reported:
+                    listing_time = _trade_listing_time(trade)
+                    sold_at = _parse_iso_datetime(trade.get("created_at") or trade.get("accepted_at"))
+                    message_lines = [
+                        "💸 <b>CSFloat sale sent</b>",
+                        "",
+                        _tg_field("🔗 Trade", trade_id, mono=True),
+                        _tg_field("📦 Item", item_name),
+                        _tg_field("🏷️ Price", sale_price),
+                    ]
+                    on_sale_text = _listing_on_sale_text(listing_time, sold_at)
+                    if on_sale_text:
+                        message_lines.append(_tg_field("⏳ Time on sale", on_sale_text))
+                    details, finance_state, matched_buyer = _steam_purchase_report_lines(
+                        sale_price, asset_id
+                    )
+                    if details:
+                        message_lines.extend(details)
+                    await send_telegram_notification("\n".join(message_lines), parse_mode="HTML")
                     sale_time = _parse_iso_datetime(
                         trade.get("accepted_at") or trade.get("created_at")
                     )
