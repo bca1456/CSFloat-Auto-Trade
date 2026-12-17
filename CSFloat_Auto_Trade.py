@@ -235,6 +235,7 @@ SELLER_SYNC_INTERVAL_SEC = 6 * 60 * 60          # интервал синхро�
 SELLER_SYNC_BATCH_SIZE = 5                      # сколько pending-трейдов проверять за раз
 SELLER_SYNC_TRANSIENT_RETRY_SEC = 15 * 60       # повтор проверки pending при транзиентной ошибке
 SELLER_SYNC_ERROR_RETRY_SEC = 12 * 60 * 60      # повтор при постоянной (нетранзиентной) ошибке
+SELLER_SYNC_LOOKBACK_DAYS = 14                  # синхронизировать только свежие pending-трейды
 PROCESSED_TRADES_TTL_DAYS = 30                  # сколько хранить обработанные трейды
 CSFLOAT_SELL_FEE_PERCENT = 2.0                  # комиссия CSFloat при продаже, %
 
@@ -261,6 +262,24 @@ REPORT_HOUR = 18                                # час отправки отч
 API_USER_INFO = "https://csfloat.com/api/v1/me"  # профиль пользователя CSFloat
 API_TRADES = "https://csfloat.com/api/v1/me/trades?state=queued,pending&limit=500"  # активные трейды CSFloat
 API_ACCEPT_TRADE = "https://csfloat.com/api/v1/trades/{trade_id}/accept"  # принятие трейда CSFloat
+API_STEAM_STATUS_NEW_OFFER = "https://csfloat.com/api/v1/trades/steam-status/new-offer"  # привязка Steam-оффера
+API_STEAM_STATUS_OFFER = "https://csfloat.com/api/v1/trades/steam-status/offer"  # статус Steam-оффера
+
+STEAM_OFFER_STATE_CODES = {
+    "INVALID": 1,
+    "ACTIVE": 2,
+    "ACCEPTED": 3,
+    "COUNTERED": 4,
+    "EXPIRED": 5,
+    "CANCELED": 6,
+    "DECLINED": 7,
+    "INVALID_ITEMS": 8,
+    "CONFIRMATION_NEED": 9,
+    "CANCELED_BY_SECONDARY_FACTOR": 10,
+    "STATE_IN_ESCROW": 11,
+    "TRADE_REVERSED": 12,
+}
+CSFLOAT_REPORTABLE_OFFER_STATUSES = ("ACTIVE", "ACCEPTED", "STATE_IN_ESCROW")
 
 COOKIE_FILE = Path("cookies.json")                                # cookies Steam-сессии
 PROCESSED_TRADES_FILE = Path("processed_trades.json")             # обработанные трейды
@@ -2023,7 +2042,12 @@ def _synthetic_trade_from_pending_entry(entry: dict) -> dict:
     }
 
 
-async def refresh_all_seller_pending_verification_from_steam(client: SteamClient, cache: SteamOfferCache = None):
+async def refresh_all_seller_pending_verification_from_steam(
+    client: SteamClient,
+    cache: SteamOfferCache = None,
+    session=None,
+    csfloat_api_key=None,
+):
     cache = cache or SteamOfferCache(client)
     entries = load_seller_pending_verification_log()
     now = datetime.now()
@@ -2033,22 +2057,33 @@ async def refresh_all_seller_pending_verification_from_steam(client: SteamClient
             continue
         try:
             last_checked = datetime.fromisoformat(entry.get("last_checked_at", ""))
+            if last_checked.tzinfo is not None:
+                last_checked = last_checked.astimezone().replace(tzinfo=None)
         except (TypeError, ValueError):
             last_checked = None
+        sent_at = _parse_iso_datetime(entry.get("sent_at"))
+        if sent_at is not None and (now - sent_at).total_seconds() > SELLER_SYNC_LOOKBACK_DAYS * 86400:
+            continue
+        status_name = str(entry.get("steam_offer_status") or "")
+        if (status_name in ("ACCEPTED", "STATE_IN_ESCROW")
+                and entry.get("csfloat_reported_offer_status") == status_name):
+            continue
         retry_after = 30 * 60 if entry.get("steam_offer_id") else SELLER_SYNC_INTERVAL_SEC
         if entry.get("sync_error"):
             retry_after = (SELLER_SYNC_TRANSIENT_RETRY_SEC
                            if entry.get("sync_error_transient")
                            else SELLER_SYNC_ERROR_RETRY_SEC)
         if last_checked is None or (now - last_checked).total_seconds() >= retry_after:
-            due_entries.append(entry)
+            due_entries.append((last_checked or datetime.min, entry))
 
-    for entry in due_entries[:SELLER_SYNC_BATCH_SIZE]:
+    due_entries.sort(key=lambda pair: pair[0])
+    for _, entry in due_entries[:SELLER_SYNC_BATCH_SIZE]:
         if not isinstance(entry, dict) or not entry.get("trade_id"):
             continue
         try:
             should_hold = await seller_pending_should_hold_without_resend(
-                client, _synthetic_trade_from_pending_entry(entry), entry, cache
+                client, _synthetic_trade_from_pending_entry(entry), entry, cache,
+                session=session, csfloat_api_key=csfloat_api_key,
             )
             if not should_hold:
                 logger.info(
@@ -2065,7 +2100,14 @@ async def refresh_all_seller_pending_verification_from_steam(client: SteamClient
             })
 
 
-async def seller_pending_should_hold_without_resend(client: SteamClient, trade: dict, entry: dict, cache: SteamOfferCache = None) -> bool:
+async def seller_pending_should_hold_without_resend(
+    client: SteamClient,
+    trade: dict,
+    entry: dict,
+    cache: SteamOfferCache = None,
+    session=None,
+    csfloat_api_key=None,
+) -> bool:
     cache = cache or SteamOfferCache(client)
     trade_id = str(trade.get("id"))
     trade_state = trade.get("state")
@@ -2103,10 +2145,19 @@ async def seller_pending_should_hold_without_resend(client: SteamClient, trade: 
         active_id = await _find_active_sent_offer_giving_asset(cache, buyer_id, asset_id_int)
         if active_id is not None:
             upsert_seller_pending_verification({**base_update, "steam_offer_id": active_id, "steam_offer_status": "ACTIVE", "note": "Оффер в Steam активен"})
+            await report_pending_entry_to_csfloat(
+                session, csfloat_api_key,
+                {**entry, **base_update, "steam_offer_id": active_id, "steam_offer_status": "ACTIVE"},
+            )
             return True
         hist_id, hist_status = await _find_recent_historical_sent_accepted_for_asset(cache, buyer_id, asset_id_int)
         if hist_id is not None:
-            upsert_seller_pending_verification({**base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status.name if hist_status else "ACCEPTED", "note": "Покупатель принял (или эскроу)"})
+            hist_status_name = hist_status.name if hist_status else "ACCEPTED"
+            upsert_seller_pending_verification({**base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status_name, "note": "Покупатель принял (или эскроу)"})
+            await report_pending_entry_to_csfloat(
+                session, csfloat_api_key,
+                {**entry, **base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status_name},
+            )
             try:
                 await report_csfloat_withdrawal(
                     trade_id, item_name, sale_price, asset_id_int,
@@ -2130,9 +2181,17 @@ async def seller_pending_should_hold_without_resend(client: SteamClient, trade: 
     base_update["sync_error_transient"] = None
     if st in (TradeOfferStatus.ACTIVE, TradeOfferStatus.CONFIRMATION_NEED):
         upsert_seller_pending_verification({**base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name, "note": "Активен / ждёт подтверждения"})
+        await report_pending_entry_to_csfloat(
+            session, csfloat_api_key,
+            {**entry, **base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name},
+        )
         return True
     if st in (TradeOfferStatus.ACCEPTED, TradeOfferStatus.STATE_IN_ESCROW):
         upsert_seller_pending_verification({**base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name, "note": "Принят / эскроу"})
+        await report_pending_entry_to_csfloat(
+            session, csfloat_api_key,
+            {**entry, **base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name},
+        )
         try:
             await report_csfloat_withdrawal(
                 trade_id, item_name, sale_price, asset_id_int,
@@ -2280,6 +2339,113 @@ async def accept_trade(session, csfloat_api_key, trade_id, trade_token):
             logger.warning(f"CSFloat accept error {trade_id}: {e}")
             return False
     return False
+
+
+async def _csfloat_post_json(session, url, csfloat_api_key, payload, *, label):
+    headers = {'Authorization': csfloat_api_key, 'Content-Type': 'application/json'}
+    for attempt in range(1, 3):
+        try:
+            async with session.post(url, headers=headers, json=payload) as response:
+                if response.status == 429:
+                    delay = _retry_after_seconds(response, CSFLOAT_429_RETRY_DELAY_SEC)
+                    logger.warning(f"CSFloat {label}: 429, повтор через {delay:.0f} сек")
+                    if attempt < 2:
+                        await asyncio.sleep(with_jitter(delay))
+                        continue
+                    return False
+                if response.status != 200:
+                    body = await response.text()
+                    logger.warning(f"CSFloat {label} failed: {response.status} {body[:300]}")
+                    return False
+                return True
+        except Exception as e:
+            logger.warning(f"CSFloat {label} error: {e}")
+            if attempt < 2:
+                await asyncio.sleep(with_jitter(2 * attempt))
+    return False
+
+
+async def report_csfloat_new_offer(session, csfloat_api_key, offer_id, asset_ids, other_steam_id64):
+    payload = {
+        "offer_id": str(offer_id),
+        "given_asset_ids": [str(a) for a in asset_ids if a is not None],
+        "received_asset_ids": [],
+    }
+    if other_steam_id64:
+        payload["other_steam_id64"] = str(other_steam_id64)
+    ok = await _csfloat_post_json(
+        session, API_STEAM_STATUS_NEW_OFFER, csfloat_api_key, payload,
+        label=f"new-offer {offer_id}",
+    )
+    if ok:
+        logger.info(f"CSFloat linked Steam offer {offer_id}")
+    return ok
+
+
+async def report_csfloat_offer_state(session, csfloat_api_key, entry):
+    status_name = str(entry.get("steam_offer_status") or "")
+    state_code = STEAM_OFFER_STATE_CODES.get(status_name)
+    offer_id = entry.get("steam_offer_id")
+    asset_id = entry.get("asset_id")
+    if not (state_code and offer_id and asset_id):
+        return False
+    sent_at = _parse_iso_datetime(entry.get("sent_at")) or datetime.now()
+    now_epoch = int(time.time())
+    offer = {
+        "offer_id": str(offer_id),
+        "state": state_code,
+        "given_asset_ids": [str(asset_id)],
+        "received_asset_ids": [],
+        "time_created": int(sent_at.timestamp()),
+        "time_updated": now_epoch,
+    }
+    if entry.get("buyer_id"):
+        offer["other_steam_id64"] = str(entry.get("buyer_id"))
+    payload = {"sent_offers": [offer], "type": 1}
+    ok = await _csfloat_post_json(
+        session, API_STEAM_STATUS_OFFER, csfloat_api_key, payload,
+        label=f"offer-state {offer_id} {status_name}",
+    )
+    if ok:
+        logger.info(f"CSFloat offer {offer_id} state reported: {status_name}")
+    return ok
+
+
+async def report_pending_entry_to_csfloat(session, csfloat_api_key, entry):
+    if session is None or not csfloat_api_key or not isinstance(entry, dict):
+        return
+    trade_id = entry.get("trade_id")
+    offer_id = entry.get("steam_offer_id")
+    status_name = str(entry.get("steam_offer_status") or "")
+    asset_id = entry.get("asset_id")
+    if not (trade_id and offer_id and asset_id):
+        return
+    if status_name not in CSFLOAT_REPORTABLE_OFFER_STATUSES:
+        return
+
+    linked = bool(entry.get("csfloat_offer_linked"))
+    if not linked:
+        linked = await report_csfloat_new_offer(
+            session, csfloat_api_key, offer_id, [asset_id], entry.get("buyer_id")
+        )
+        if linked:
+            linked_at = datetime.now().isoformat(timespec="seconds")
+            entry = {**entry, "csfloat_offer_linked": True, "csfloat_offer_linked_at": linked_at}
+            upsert_seller_pending_verification({
+                "trade_id": str(trade_id),
+                "csfloat_offer_linked": True,
+                "csfloat_offer_linked_at": linked_at,
+            })
+    if not linked:
+        return
+    if entry.get("csfloat_reported_offer_status") == status_name:
+        return
+    if await report_csfloat_offer_state(session, csfloat_api_key, entry):
+        upsert_seller_pending_verification({
+            "trade_id": str(trade_id),
+            "csfloat_reported_offer_status": status_name,
+            "csfloat_offer_state_reported_at": datetime.now().isoformat(timespec="seconds"),
+        })
 
 
 def load_buyer_purchases_log():
@@ -2513,7 +2679,9 @@ async def confirm_offers_via_asf(expected_count=None, max_retries=3, retry_delay
 
 async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMixin, processed_trades):
     offer_cache = SteamOfferCache(client)
-    await refresh_all_seller_pending_verification_from_steam(client, offer_cache)
+    await refresh_all_seller_pending_verification_from_steam(
+        client, offer_cache, session=session, csfloat_api_key=csfloat_api_key
+    )
 
     user_info = await get_user_info(session, csfloat_api_key)
     if not user_info or user_info.get('actionable_trades', 0) == 0:
@@ -2753,18 +2921,21 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
         if send_success:
             _mark_processed(processed_trades, trade_id)
             stats["seller_sent"] += 1
-            upsert_seller_pending_verification({
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            pending_entry = {
                 "trade_id": str(trade_id), "item_name": item_name, "sale_price": sale_price,
                 "asset_id": str(asset_id), "buyer_id": str(buyer_id),
                 "steam_offer_id": sent_offer_id,
-                "sent_at": datetime.now().isoformat(timespec="seconds"),
+                "sent_at": now_iso,
                 "listing_time": trade.get("contract", {}).get("created_at"),
                 "csfloat_state": trade_state or "unknown",
                 "steam_offer_status": sent_offer_status,
                 "resend_attempts": resend_attempts,
-                "last_checked_at": datetime.now().isoformat(timespec="seconds"),
+                "last_checked_at": now_iso,
                 "note": "Оффер создан, требуется подтверждение через ASF",
-            })
+            }
+            upsert_seller_pending_verification(pending_entry)
+            await report_pending_entry_to_csfloat(session, csfloat_api_key, pending_entry)
         else:
             logger.warning(f"Trade {trade_id} не помечен как обработанный — повторная попытка при следующей проверке.")
             if resend_attempts:
@@ -2793,7 +2964,8 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
             for entry in pending_entries_to_confirm:
                 try:
                     await seller_pending_should_hold_without_resend(
-                        client, _synthetic_trade_from_pending_entry(entry), entry, offer_cache
+                        client, _synthetic_trade_from_pending_entry(entry), entry, offer_cache,
+                        session=session, csfloat_api_key=csfloat_api_key,
                     )
                 except Exception as e:
                     logger.warning(
