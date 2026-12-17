@@ -235,8 +235,10 @@ SELLER_SYNC_INTERVAL_SEC = 6 * 60 * 60          # интервал синхро�
 SELLER_SYNC_BATCH_SIZE = 5                      # сколько pending-трейдов проверять за раз
 SELLER_SYNC_TRANSIENT_RETRY_SEC = 15 * 60       # повтор проверки pending при транзиентной ошибке
 SELLER_SYNC_ERROR_RETRY_SEC = 12 * 60 * 60      # повтор при постоянной (нетранзиентной) ошибке
-SELLER_SYNC_LOOKBACK_DAYS = 14                  # синхронизировать только свежие pending-трейды
+SELLER_SYNC_LOOKBACK_DAYS = 4                   # синхронизировать только свежие pending-трейды
 ASF_CONFIRM_MAX_AGE_SEC = 95 * 60               # не подтверждать офферы старше окна (CSFloat дедлайн 2ч)
+CSFLOAT_OFFER_REPORT_MAX_AGE_SEC = 48 * 60 * 60 # не репортить в CSFloat офферы старше 48ч
+CSFLOAT_FAILED_TRADE_STATES = {"failed", "cancelled", "canceled", "expired", "refunded"}
 PROCESSED_TRADES_TTL_DAYS = 30                  # сколько хранить обработанные трейды
 CSFLOAT_SELL_FEE_PERCENT = 2.0                  # комиссия CSFloat при продаже, %
 
@@ -263,6 +265,7 @@ REPORT_HOUR = 18                                # час отправки отч
 API_USER_INFO = "https://csfloat.com/api/v1/me"  # профиль пользователя CSFloat
 API_TRADES = "https://csfloat.com/api/v1/me/trades?state=queued,pending&limit=500"  # активные трейды CSFloat
 API_ACCEPT_TRADE = "https://csfloat.com/api/v1/trades/{trade_id}/accept"  # принятие трейда CSFloat
+API_TRADE = "https://csfloat.com/api/v1/trades/{trade_id}"  # детали трейда CSFloat
 API_STEAM_STATUS_NEW_OFFER = "https://csfloat.com/api/v1/trades/steam-status/new-offer"  # привязка Steam-оффера
 API_STEAM_STATUS_OFFER = "https://csfloat.com/api/v1/trades/steam-status/offer"  # статус Steam-оффера
 
@@ -1289,6 +1292,23 @@ def _mark_withdrawal_reported(state, trade_id, item_name, sale_price_text, asset
     _save_steam_finance_state(state)
 
 
+def _mark_withdrawal_skipped(trade_id, item_name, sale_price_text, asset_id, reason) -> bool:
+    state = _load_steam_finance_state()
+    reported = state.setdefault("reported_withdrawals", {})
+    trade_key = str(trade_id)
+    if trade_key in reported:
+        return False
+    reported[trade_key] = {
+        "item_name": item_name,
+        "sale_price": sale_price_text,
+        "asset_id": str(asset_id) if asset_id is not None else None,
+        "skipped": reason,
+        "reported_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _save_steam_finance_state(state)
+    return True
+
+
 async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_id, sale_time=None,
                                     listing_time=None):
     state = _load_steam_finance_state()
@@ -2074,8 +2094,7 @@ async def refresh_all_seller_pending_verification_from_steam(
         if sent_at is not None and (now - sent_at).total_seconds() > SELLER_SYNC_LOOKBACK_DAYS * 86400:
             continue
         status_name = str(entry.get("steam_offer_status") or "")
-        if (status_name in ("ACCEPTED", "STATE_IN_ESCROW")
-                and entry.get("csfloat_reported_offer_status") == status_name):
+        if entry.get("csfloat_withdrawal_handled_at") or entry.get("csfloat_trade_failed_notified_at"):
             continue
         retry_after = 30 * 60 if entry.get("steam_offer_id") else SELLER_SYNC_INTERVAL_SEC
         if entry.get("sync_error"):
@@ -2163,18 +2182,11 @@ async def seller_pending_should_hold_without_resend(
         if hist_id is not None:
             hist_status_name = hist_status.name if hist_status else "ACCEPTED"
             upsert_seller_pending_verification({**base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status_name, "note": "Покупатель принял (или эскроу)"})
-            await report_pending_entry_to_csfloat(
-                session, csfloat_api_key,
-                {**entry, **base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status_name},
+            updated_entry = {**entry, **base_update, "steam_offer_id": hist_id, "steam_offer_status": hist_status_name}
+            await report_pending_entry_to_csfloat(session, csfloat_api_key, updated_entry)
+            await handle_accepted_seller_offer(
+                session, csfloat_api_key, trade_id, item_name, sale_price, asset_id_int, updated_entry,
             )
-            try:
-                await report_csfloat_withdrawal(
-                    trade_id, item_name, sale_price, asset_id_int,
-                    sale_time=_parse_iso_datetime(entry.get("sent_at")),
-                    listing_time=_parse_iso_datetime(entry.get("listing_time")),
-                )
-            except Exception as e:
-                logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
             return True
         upsert_seller_pending_verification({**base_update, "sync_error": None, "sync_error_transient": None, "note": "Оффер не найден"})
         return True
@@ -2197,17 +2209,11 @@ async def seller_pending_should_hold_without_resend(
         return True
     if st in (TradeOfferStatus.ACCEPTED, TradeOfferStatus.STATE_IN_ESCROW):
         upsert_seller_pending_verification({**base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name, "note": "Принят / эскроу"})
-        await report_pending_entry_to_csfloat(
-            session, csfloat_api_key,
-            {**entry, **base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name},
+        updated_entry = {**entry, **base_update, "steam_offer_id": steam_oid, "steam_offer_status": st.name}
+        await report_pending_entry_to_csfloat(session, csfloat_api_key, updated_entry)
+        await handle_accepted_seller_offer(
+            session, csfloat_api_key, trade_id, item_name, sale_price, asset_id_int, updated_entry,
         )
-        try:
-            await report_csfloat_withdrawal(
-                trade_id, item_name, sale_price, asset_id_int,
-                sale_time=_parse_iso_datetime(entry.get("sent_at")),
-            )
-        except Exception as e:
-            logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
         return True
     if st in (TradeOfferStatus.DECLINED, TradeOfferStatus.CANCELED, TradeOfferStatus.EXPIRED, TradeOfferStatus.INVALID, TradeOfferStatus.INVALID_ITEMS, TradeOfferStatus.CANCELED_BY_SECONDARY_FACTOR):
         was_terminal = entry.get("steam_offer_status") == st.name
@@ -2327,6 +2333,30 @@ async def get_trades(session, csfloat_api_key):
     return None
 
 
+async def get_csfloat_trade(session, csfloat_api_key, trade_id):
+    url = API_TRADE.format(trade_id=trade_id)
+    headers = {'Authorization': csfloat_api_key}
+    for attempt in range(1, 3):
+        try:
+            async with session.get(url, headers=headers) as response:
+                if response.status == 429:
+                    delay = _retry_after_seconds(response, CSFLOAT_429_RETRY_DELAY_SEC)
+                    logger.warning(f"CSFloat get_trade {trade_id}: 429, повтор через {delay:.0f} сек")
+                    if attempt < 2:
+                        await asyncio.sleep(with_jitter(delay))
+                        continue
+                    return None
+                if response.status != 200:
+                    logger.warning(f"CSFloat get_trade {trade_id} failed: {response.status} {await response.text()}")
+                    return None
+                return await response.json()
+        except Exception as e:
+            logger.warning(f"CSFloat get_trade {trade_id} error: {e}")
+            if attempt < 2:
+                await asyncio.sleep(with_jitter(2 * attempt))
+    return None
+
+
 async def accept_trade(session, csfloat_api_key, trade_id, trade_token):
     url = API_ACCEPT_TRADE.format(trade_id=trade_id)
     headers = {'Authorization': csfloat_api_key, 'Content-Type': 'application/json'}
@@ -2431,6 +2461,11 @@ async def report_pending_entry_to_csfloat(session, csfloat_api_key, entry):
         return
     if status_name not in CSFLOAT_REPORTABLE_OFFER_STATUSES:
         return
+    if entry.get("csfloat_trade_failed_notified_at"):
+        return
+    sent_at = _parse_iso_datetime(entry.get("sent_at"))
+    if sent_at is not None and (datetime.now() - sent_at).total_seconds() > CSFLOAT_OFFER_REPORT_MAX_AGE_SEC:
+        return
 
     linked = bool(entry.get("csfloat_offer_linked"))
     if not linked:
@@ -2455,6 +2490,92 @@ async def report_pending_entry_to_csfloat(session, csfloat_api_key, entry):
             "csfloat_reported_offer_status": status_name,
             "csfloat_offer_state_reported_at": datetime.now().isoformat(timespec="seconds"),
         })
+
+
+async def handle_accepted_seller_offer(session, csfloat_api_key, trade_id, item_name,
+                                       sale_price_text, asset_id, entry):
+    trade_id_str = str(trade_id)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    if entry.get("csfloat_trade_failed_notified_at"):
+        return
+    if session is None or not csfloat_api_key:
+        try:
+            await report_csfloat_withdrawal(
+                trade_id, item_name, sale_price_text, asset_id,
+                sale_time=_parse_iso_datetime(entry.get("sent_at")),
+                listing_time=_parse_iso_datetime(entry.get("listing_time")),
+            )
+        except Exception as e:
+            logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
+        return
+
+    csfloat_trade = await get_csfloat_trade(session, csfloat_api_key, trade_id_str)
+    if csfloat_trade is None:
+        upsert_seller_pending_verification({
+            "trade_id": trade_id_str,
+            "withdrawal_report_pending": True,
+            "note": "Не удалось проверить статус трейда на CSFloat",
+        })
+        return
+
+    trade_state = str(csfloat_trade.get("state") or "unknown")
+    contract = csfloat_trade.get("contract") or {}
+    contract_state = str(contract.get("state") or "unknown")
+    if (trade_state.lower() in CSFLOAT_FAILED_TRADE_STATES
+            or contract_state.lower() in CSFLOAT_FAILED_TRADE_STATES):
+        logger.warning(
+            f"Trade {trade_id_str}: Steam offer accepted, but CSFloat trade is "
+            f"{trade_state}/{contract_state}"
+        )
+        first_skip = _mark_withdrawal_skipped(
+            trade_id_str, item_name, sale_price_text, asset_id,
+            f"csfloat trade {trade_state}/{contract_state}",
+        )
+        if first_skip or not entry.get("csfloat_trade_failed_notified_at"):
+            lines = [
+                "⚠️ <b>CSFloat trade failed, but Steam offer accepted</b>",
+                "",
+                _tg_field("📦 Item", item_name),
+                _tg_field("🔗 Trade", trade_id_str, mono=True),
+                _tg_field("🛒 Steam offer", entry.get("steam_offer_id") or "unknown", mono=True),
+                _tg_field("🏷️ Price", sale_price_text),
+                _tg_field("📄 CSFloat", f"{trade_state} / {contract_state}"),
+                "",
+                "Item was delivered in Steam, but CSFloat marked the trade failed. "
+                "Probably the offer wasn't linked in time — check with CSFloat support.",
+            ]
+            await send_telegram_notification("\n".join(lines), parse_mode="HTML")
+        upsert_seller_pending_verification({
+            "trade_id": trade_id_str,
+            "csfloat_trade_state": trade_state,
+            "csfloat_trade_failed_notified_at": now_iso,
+            "csfloat_withdrawal_handled_at": now_iso,
+            "withdrawal_report_pending": False,
+            "note": f"CSFloat трейд {trade_state}/{contract_state}, но Steam-оффер принят",
+        })
+        return
+
+    try:
+        await report_csfloat_withdrawal(
+            trade_id, item_name, sale_price_text, asset_id,
+            sale_time=_parse_iso_datetime(entry.get("sent_at")),
+            listing_time=_parse_iso_datetime(entry.get("listing_time")),
+        )
+    except Exception as e:
+        logger.warning(f"Withdrawal report failed for trade {trade_id}: {e}")
+        upsert_seller_pending_verification({
+            "trade_id": trade_id_str,
+            "csfloat_trade_state": trade_state,
+            "withdrawal_report_pending": True,
+            "note": "Ошибка отчёта о продаже; повтор при следующем синке",
+        })
+        return
+    upsert_seller_pending_verification({
+        "trade_id": trade_id_str,
+        "csfloat_trade_state": trade_state,
+        "csfloat_withdrawal_handled_at": now_iso,
+        "withdrawal_report_pending": False,
+    })
 
 
 def load_buyer_purchases_log():
