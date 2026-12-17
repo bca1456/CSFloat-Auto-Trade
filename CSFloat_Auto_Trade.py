@@ -236,6 +236,7 @@ SELLER_SYNC_BATCH_SIZE = 5                      # сколько pending-тре�
 SELLER_SYNC_TRANSIENT_RETRY_SEC = 15 * 60       # повтор проверки pending при транзиентной ошибке
 SELLER_SYNC_ERROR_RETRY_SEC = 12 * 60 * 60      # повтор при постоянной (нетранзиентной) ошибке
 SELLER_SYNC_LOOKBACK_DAYS = 14                  # синхронизировать только свежие pending-трейды
+ASF_CONFIRM_MAX_AGE_SEC = 95 * 60               # не подтверждать офферы старше окна (CSFloat дедлайн 2ч)
 PROCESSED_TRADES_TTL_DAYS = 30                  # сколько хранить обработанные трейды
 CSFLOAT_SELL_FEE_PERCENT = 2.0                  # комиссия CSFloat при продаже, %
 
@@ -432,11 +433,19 @@ def _is_auth_error(exc: Exception) -> bool:
 
 
 def _is_transient_error(exc: Exception) -> bool:
-    """Транзиентные ошибки (лимиты/паузы), которые не должны блокировать проверку надолго."""
-    if isinstance(exc, SteamRateLimited):
+    """Транзиентные ошибки (лимиты/паузы/сеть), которые не должны блокировать проверку надолго."""
+    if isinstance(exc, (SteamRateLimited, asyncio.TimeoutError, aiohttp.ClientConnectionError,
+                        aiohttp.ClientPayloadError, aiohttp.ServerDisconnectedError, OSError)):
+        return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
         return True
     error_text = str(exc).lower()
-    return any(token in error_text for token in ("cooldown", "rate limit", "429", "timeout", "temporarily"))
+    return any(token in error_text for token in (
+        "cooldown", "rate limit", "429", "timeout", "timed out", "temporarily",
+        "connect", "connection", "network", "dns", "unreachable", "reset",
+        "refused", "no route", "ssl",
+    ))
 
 
 def _save_steam_cookies(client):
@@ -2673,6 +2682,43 @@ async def confirm_offers_via_asf(expected_count=None, max_retries=3, retry_delay
     return False
 
 
+async def confirm_pending_offers_and_sync(client, offer_cache: SteamOfferCache, session, csfloat_api_key):
+    """Подтверждает зависшие CONFIRMATION_NEED офферы через ASF и синкает их статус."""
+    pending_all = load_seller_pending_verification_log()
+    now = datetime.now()
+    pending_entries_to_confirm = []
+    offers_to_confirm = []
+    for entry in pending_all:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("steam_offer_status") != "CONFIRMATION_NEED" or not entry.get("steam_offer_id"):
+            continue
+        sent_at = _parse_iso_datetime(entry.get("sent_at"))
+        if sent_at is not None and (now - sent_at).total_seconds() > SELLER_SYNC_LOOKBACK_DAYS * 86400:
+            continue
+        if sent_at is not None and (now - sent_at).total_seconds() > ASF_CONFIRM_MAX_AGE_SEC:
+            continue
+        oid = entry["steam_offer_id"]
+        pending_entries_to_confirm.append(entry)
+        if oid not in offers_to_confirm:
+            offers_to_confirm.append(oid)
+
+    if not offers_to_confirm:
+        return
+    logger.info(f"Confirming {len(offers_to_confirm)} Steam offer(s) through ASF...")
+    if await confirm_offers_via_asf(expected_count=len(offers_to_confirm)):
+        for entry in pending_entries_to_confirm:
+            try:
+                await seller_pending_should_hold_without_resend(
+                    client, _synthetic_trade_from_pending_entry(entry), entry, offer_cache,
+                    session=session, csfloat_api_key=csfloat_api_key,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Post-ASF status sync failed for trade {entry.get('trade_id')}: {e}"
+                )
+
+
 # =============================================================================
 # ГЛАВНЫЙ ЦИКЛ ПРОВЕРКИ CSFloat ТРЕЙДОВ
 # =============================================================================
@@ -2682,9 +2728,15 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
     await refresh_all_seller_pending_verification_from_steam(
         client, offer_cache, session=session, csfloat_api_key=csfloat_api_key
     )
+    await confirm_pending_offers_and_sync(client, offer_cache, session, csfloat_api_key)
 
     user_info = await get_user_info(session, csfloat_api_key)
-    if not user_info or user_info.get('actionable_trades', 0) == 0:
+    if not user_info:
+        logger.warning(
+            f"CSFloat user info unavailable; skipping trade pass, retry in {CHECK_INTERVAL_MINUTES} min."
+        )
+        return
+    if user_info.get('actionable_trades', 0) == 0:
         logger.info(f"No actionable trades. Waiting {CHECK_INTERVAL_MINUTES} min.")
         return
 
@@ -2946,31 +2998,7 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 })
             stats["failed"] += 1
 
-    pending_all = load_seller_pending_verification_log()
-    pending_entries_to_confirm = []
-    offers_to_confirm = []
-    for entry in pending_all:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("steam_offer_status") == "CONFIRMATION_NEED" and entry.get("steam_offer_id"):
-            oid = entry["steam_offer_id"]
-            pending_entries_to_confirm.append(entry)
-            if oid not in offers_to_confirm:
-                offers_to_confirm.append(oid)
-
-    if offers_to_confirm:
-        logger.info(f"Confirming {len(offers_to_confirm)} Steam offer(s) through ASF...")
-        if await confirm_offers_via_asf(expected_count=len(offers_to_confirm)):
-            for entry in pending_entries_to_confirm:
-                try:
-                    await seller_pending_should_hold_without_resend(
-                        client, _synthetic_trade_from_pending_entry(entry), entry, offer_cache,
-                        session=session, csfloat_api_key=csfloat_api_key,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Post-ASF status sync failed for trade {entry.get('trade_id')}: {e}"
-                    )
+    await confirm_pending_offers_and_sync(client, offer_cache, session, csfloat_api_key)
 
     logger.info(
         f"Trade pass summary: total={stats['total']}, sent={stats['seller_sent']}, "
