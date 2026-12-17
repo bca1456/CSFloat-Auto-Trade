@@ -605,16 +605,13 @@ def load_processed_trades() -> dict:
 def save_processed_trades(processed_trades: dict):
     """Убирает из памяти/файла трейды старше PROCESSED_TRADES_TTL_DAYS."""
     cutoff = datetime.now() - timedelta(days=PROCESSED_TRADES_TTL_DAYS)
-    now_iso = datetime.now().isoformat(timespec="seconds")
     pruned = {}
     for trade_id, ts in processed_trades.items():
         try:
             if datetime.fromisoformat(ts) >= cutoff:
                 pruned[trade_id] = ts
-                continue
         except (TypeError, ValueError):
             pass
-        pruned[trade_id] = now_iso
     processed_trades.clear()
     processed_trades.update(pruned)
     _atomic_write_json(PROCESSED_TRADES_FILE, pruned)
@@ -1015,7 +1012,7 @@ def _backfill_finance_ledger(state):
     now = datetime.now()
 
     for trade_id, entry in (state.get("reported_withdrawals") or {}).items():
-        if not isinstance(entry, dict) or entry.get("skipped"):
+        if not isinstance(entry, dict) or entry.get("skipped") or entry.get("pending"):
             continue
         when = _parse_iso_datetime(entry.get("reported_at")) or now
         _record_withdrawal_ledger(
@@ -1027,6 +1024,7 @@ def _backfill_finance_ledger(state):
         if (
             not isinstance(entry, dict)
             or entry.get("steam_offer_status") not in ("ACCEPTED", "STATE_IN_ESCROW")
+            or entry.get("csfloat_trade_failed_notified_at")
         ):
             continue
         when = (
@@ -1296,7 +1294,8 @@ def _mark_withdrawal_skipped(trade_id, item_name, sale_price_text, asset_id, rea
     state = _load_steam_finance_state()
     reported = state.setdefault("reported_withdrawals", {})
     trade_key = str(trade_id)
-    if trade_key in reported:
+    existing = reported.get(trade_key)
+    if isinstance(existing, dict) and existing.get("skipped"):
         return False
     reported[trade_key] = {
         "item_name": item_name,
@@ -1305,6 +1304,15 @@ def _mark_withdrawal_skipped(trade_id, item_name, sale_price_text, asset_id, rea
         "skipped": reason,
         "reported_at": datetime.now().isoformat(timespec="seconds"),
     }
+    ledger = state.get("finance_ledger") or []
+    state["finance_ledger"] = [
+        e for e in ledger
+        if not (
+            isinstance(e, dict)
+            and e.get("type") == "withdrawal"
+            and str(e.get("reference")) == trade_key
+        )
+    ]
     _save_steam_finance_state(state)
     return True
 
@@ -1314,7 +1322,22 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
     state = _load_steam_finance_state()
     trade_key = str(trade_id)
     reported = state.setdefault("reported_withdrawals", {})
-    if trade_key in reported:
+    existing = reported.get(trade_key)
+    if existing is not None:
+        if isinstance(existing, dict) and existing.get("pending"):
+            _record_withdrawal_ledger(
+                state, trade_id,
+                item_name or existing.get("item_name"),
+                sale_price_text or existing.get("sale_price"),
+                asset_id if asset_id is not None else existing.get("asset_id"),
+                sale_time or _parse_iso_datetime(existing.get("sale_time")),
+                cost_amount=existing.get("cost_amount"),
+                cost_currency=existing.get("cost_currency"),
+                cost_source=existing.get("cost_source"),
+            )
+            existing.pop("pending", None)
+            existing["finalized_at"] = datetime.now().isoformat(timespec="seconds")
+            _save_steam_finance_state(state)
         return
 
     baseline = _parse_iso_datetime(state.get("reporting_since"))
@@ -3005,18 +3028,6 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
             sent_offer_status = (
                 existing_offer_status.name if existing_offer_status else "CONFIRMATION_NEED"
             )
-            upsert_seller_pending_verification({
-                "trade_id": str(trade_id), "item_name": item_name, "sale_price": sale_price,
-                "asset_id": str(asset_id), "buyer_id": str(buyer_id),
-                "steam_offer_id": int(existing_offer_id),
-                "csfloat_state": trade_state or "unknown",
-                "steam_offer_status": existing_offer_status.name,
-                "last_checked_at": datetime.now().isoformat(timespec="seconds"),
-                "sent_at": datetime.now().isoformat(timespec="seconds"),
-                "listing_time": trade.get("contract", {}).get("created_at"),
-                "resend_attempts": resend_attempts,
-                "note": "Оффер уже отправлялся ранее; ждём verified на CSFloat",
-            })
         else:
             logger.info(f"Trade {trade_id} уже принято. Отправка '{item_name}' за {sale_price}.")
             try:
@@ -3105,10 +3116,22 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                 "steam_offer_status": sent_offer_status,
                 "resend_attempts": resend_attempts,
                 "last_checked_at": now_iso,
+                "csfloat_offer_linked": False,
+                "csfloat_offer_linked_at": None,
+                "csfloat_reported_offer_status": None,
+                "csfloat_offer_state_reported_at": None,
+                "csfloat_trade_state": None,
+                "csfloat_trade_failed_notified_at": None,
+                "csfloat_withdrawal_handled_at": None,
+                "withdrawal_report_pending": False,
                 "note": "Оффер создан, требуется подтверждение через ASF",
             }
             upsert_seller_pending_verification(pending_entry)
             await report_pending_entry_to_csfloat(session, csfloat_api_key, pending_entry)
+            if sent_offer_status in ("ACCEPTED", "STATE_IN_ESCROW"):
+                await handle_accepted_seller_offer(
+                    session, csfloat_api_key, trade_id, item_name, sale_price, asset_id, pending_entry,
+                )
         else:
             logger.warning(f"Trade {trade_id} не помечен как обработанный — повторная попытка при следующей проверке.")
             if resend_attempts:
