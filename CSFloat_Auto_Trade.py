@@ -2139,7 +2139,7 @@ async def refresh_all_seller_pending_verification_from_steam(
             if not should_hold:
                 logger.info(
                     f"seller_sent_pending_verification {entry.get('trade_id')}: "
-                    "Steam offer finalized; resend will be attempted on the next pass"
+                    "Steam offer finalized; resend only if CSFloat still shows the trade as actionable"
                 )
         except Exception as e:
             logger.warning(f"seller_sent_pending_verification sync deferred for {entry.get('trade_id')}: {e}")
@@ -2242,7 +2242,10 @@ async def seller_pending_should_hold_without_resend(
         was_terminal = entry.get("steam_offer_status") == st.name
         upsert_seller_pending_verification({**base_update, "steam_offer_id": None, "steam_offer_status": st.name, "note": f"Завершён: {st.name}"})
         if not was_terminal:
-            logger.warning(f"Trade {trade_id}: Steam offer {steam_oid} closed with {st.name}; will retry while trade is active")
+            logger.warning(
+                f"Trade {trade_id}: Steam offer {steam_oid} closed with {st.name}; "
+                "resend only if CSFloat still shows the trade as actionable"
+            )
             message_lines = [
                 "⚠️ <b>Seller Steam offer closed</b>",
                 "",
