@@ -245,7 +245,7 @@ CSFLOAT_SELL_FEE_PERCENT = 2.0                  # комиссия CSFloat пр�
 # Статистика по Steam: проверка баланса и истории рынка раз в N циклов
 STEAM_FINANCE_SYNC_EVERY_N_CYCLES = 7           # синхронизация финансов раз в N циклов
 STEAM_MARKET_HISTORY_PAGE_SIZE = 50             # размер первой страницы истории Steam-маркета
-STEAM_MARKET_HISTORY_FOLLOWUP_PAGE_SIZE = 25    # размер последующих страниц истории
+STEAM_MARKET_HISTORY_FOLLOWUP_PAGE_SIZE = 50    # размер последующих страниц истории
 STEAM_MARKET_HISTORY_INITIAL_MAX_PAGES = 30     # страниц истории при первой синхронизации
 STEAM_MARKET_HISTORY_INCREMENTAL_MAX_PAGES = 5  # страниц истории при обычной синхронизации
 STEAM_HISTORY_LOOKBACK_DAYS = 365               # глубина истории Steam-маркета, дней
