@@ -254,7 +254,8 @@ STEAM_FINANCE_STATE_MAX_PROCESSED = 5000        # сколько обработ�
 STEAM_FINANCE_STATE_MAX_EVENT_KEYS = 20000      # сколько ключей событий истории хранить
 STEAM_FINANCE_CACHE_VERSION = 2                 # версия кэша финансового состояния
 FINANCE_LEDGER_TTL_DAYS = 400                   # срок хранения записей ledger, дней
-FINANCE_LEDGER_BACKFILL_VERSION = 2             # версия миграции/дозаполнения ledger
+FINANCE_LEDGER_BACKFILL_VERSION = 3             # версия миграции/дозаполнения ledger
+STEAM_FINANCE_RESYNC_VERSION = 1                # версия полного ресинка истории Steam
 
 # Периодические отчёты
 WEEKLY_REPORT_WEEKDAY = 6                       # день недели недельного отчёта (0=Пн)
@@ -831,20 +832,65 @@ def _csfloat_purchase_is_settled(entry: dict) -> bool:
     return bool(entry.get("steam_sale_reported_at") or entry.get("csfloat_sale_reported_at"))
 
 
-def _find_csfloat_purchase_for_withdrawal(asset_id):
+def _find_csfloat_purchase_for_withdrawal(asset_id, item_name=None):
     """Ищет незакрытую покупку на CSFloat по asset_id для продажи на CSFloat."""
-    if asset_id is None:
-        return None
-    target_asset = str(asset_id)
-    for entry in load_buyer_purchases_log():
-        if (
-            isinstance(entry, dict)
-            and not _csfloat_purchase_is_settled(entry)
-            and entry.get("asset_id") is not None
-            and str(entry.get("asset_id")) == target_asset
-        ):
-            return entry
+    purchases = load_buyer_purchases_log()
+    if asset_id is not None:
+        target_asset = str(asset_id)
+        for entry in purchases:
+            if (
+                isinstance(entry, dict)
+                and not _csfloat_purchase_is_settled(entry)
+                and entry.get("asset_id") is not None
+                and str(entry.get("asset_id")) == target_asset
+            ):
+                return entry
+    if item_name:
+        for entry in purchases:
+            if (
+                isinstance(entry, dict)
+                and not _csfloat_purchase_is_settled(entry)
+                and entry.get("item_name") == item_name
+            ):
+                return entry
     return None
+
+
+def _find_steam_purchase_for_withdrawal(state, asset_id, item_name=None, sale_time=None):
+    purchases = state.get("purchases") or {}
+    if asset_id is not None:
+        key = str(asset_id)
+        exact = purchases.get(key)
+        if isinstance(exact, dict):
+            return key, exact
+    if not item_name:
+        return None, None
+    reported = state.get("reported_withdrawals") or {}
+    used_keys = set()
+    for entry in reported.values():
+        if not isinstance(entry, dict) or entry.get("skipped"):
+            continue
+        if entry.get("purchase_key"):
+            used_keys.add(str(entry.get("purchase_key")))
+        if entry.get("asset_id") is not None:
+            used_keys.add(str(entry.get("asset_id")))
+    candidates = []
+    for key, entry in purchases.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("name") != item_name:
+            continue
+        if entry.get("csfloat_sale_trade_id") or str(key) in used_keys:
+            continue
+        purchased_at = _parse_iso_datetime(entry.get("time"))
+        if sale_time is not None and purchased_at is not None and purchased_at > sale_time:
+            continue
+        candidates.append((purchased_at or datetime.min, str(key), entry))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: item[0])
+    _, key, entry = candidates[0]
+    return key, entry
 
 
 def _mark_csfloat_purchase_sold(entry: dict, trade_id):
@@ -856,9 +902,11 @@ def _mark_csfloat_purchase_sold(entry: dict, trade_id):
     upsert_buyer_purchase(entry)
 
 
-def _steam_purchase_report_lines(sale_price_text, asset_id):
+def _steam_purchase_report_lines(sale_price_text, asset_id, item_name=None, sale_time=None, trade_id=None):
     state = _load_steam_finance_state()
-    purchase = state.get("purchases", {}).get(str(asset_id)) if asset_id is not None else None
+    purchase_key, purchase = _find_steam_purchase_for_withdrawal(
+        state, asset_id, item_name=item_name, sale_time=sale_time,
+    )
     matched_buyer = None
     cost_amount = None
     cost_currency = None
@@ -867,13 +915,15 @@ def _steam_purchase_report_lines(sale_price_text, asset_id):
     profit_label = "📉 Withdrawal from Steam"
 
     if purchase:
+        if trade_id is not None:
+            purchase["csfloat_sale_trade_id"] = str(trade_id)
         cost_amount = int(purchase.get("paid") or 0) / 100
         cost_currency = (purchase.get("currency") or "USD").upper()
         cost_text = f"{cost_amount:.2f} {cost_currency}"
     else:
-        matched_buyer = _find_csfloat_purchase_for_withdrawal(asset_id)
+        matched_buyer = _find_csfloat_purchase_for_withdrawal(asset_id, item_name=item_name)
         if not matched_buyer:
-            return None, state, None
+            return None, state, None, None
         cost_label = "🛍️ Bought on CSFloat"
         profit_label = "📉 Profit vs CSFloat purchase"
         cost_text = matched_buyer.get("sale_price") or "unknown price"
@@ -901,7 +951,7 @@ def _steam_purchase_report_lines(sale_price_text, asset_id):
             lines.append(_tg_field(profit_label, f"{percent:+.1f}%"))
         else:
             lines.append(_tg_field(profit_label, "n/a (currency mismatch)"))
-    return lines, state, matched_buyer
+    return lines, state, matched_buyer, purchase_key
 
 
 def _append_finance_ledger(state, entry):
@@ -1003,6 +1053,56 @@ def _prune_finance_ledger(state, now=None):
     state["finance_ledger"] = kept
 
 
+def _resync_withdrawal_purchase_matches(state, now):
+    reported = state.get("reported_withdrawals") or {}
+    entries = []
+    for trade_id, entry in reported.items():
+        if not isinstance(entry, dict) or entry.get("skipped") or entry.get("pending"):
+            continue
+        when = _parse_iso_datetime(entry.get("reported_at")) or now
+        entries.append((when, str(trade_id), entry))
+    entries.sort(key=lambda item: item[0])
+
+    for when, trade_id, entry in entries:
+        asset_id = entry.get("asset_id")
+        item_name = entry.get("item_name")
+        sale_price_text = entry.get("sale_price")
+
+        purchase_key = entry.get("purchase_key")
+        purchase = None
+        if purchase_key is not None:
+            purchase = (state.get("purchases") or {}).get(str(purchase_key))
+        if not isinstance(purchase, dict):
+            purchase_key, purchase = _find_steam_purchase_for_withdrawal(
+                state, asset_id, item_name=item_name, sale_time=when,
+            )
+        if isinstance(purchase, dict):
+            entry["purchase_key"] = str(purchase_key)
+            purchase["csfloat_sale_trade_id"] = trade_id
+            cost_amount = int(purchase.get("paid") or 0) / 100
+            cost_currency = (purchase.get("currency") or "USD").upper()
+            _record_withdrawal_ledger(
+                state, trade_id, item_name, sale_price_text, asset_id, when,
+                cost_amount=cost_amount, cost_currency=cost_currency, cost_source="steam",
+            )
+            continue
+
+        matched_buyer = _find_csfloat_purchase_for_withdrawal(asset_id, item_name=item_name)
+        if matched_buyer:
+            cost_amount, cost_currency = _parse_price_text(matched_buyer.get("sale_price"))
+            cost_currency = (cost_currency or "").upper() or None
+            _record_withdrawal_ledger(
+                state, trade_id, item_name, sale_price_text, asset_id, when,
+                cost_amount=cost_amount, cost_currency=cost_currency, cost_source="csfloat",
+            )
+            _mark_csfloat_purchase_sold(matched_buyer, trade_id)
+            continue
+
+        _record_withdrawal_ledger(
+            state, trade_id, item_name, sale_price_text, asset_id, when,
+        )
+
+
 def _backfill_finance_ledger(state):
     if (
         state.get("ledger_backfilled")
@@ -1011,14 +1111,7 @@ def _backfill_finance_ledger(state):
         return
     now = datetime.now()
 
-    for trade_id, entry in (state.get("reported_withdrawals") or {}).items():
-        if not isinstance(entry, dict) or entry.get("skipped") or entry.get("pending"):
-            continue
-        when = _parse_iso_datetime(entry.get("reported_at")) or now
-        _record_withdrawal_ledger(
-            state, trade_id, entry.get("item_name"), entry.get("sale_price"),
-            entry.get("asset_id"), when,
-        )
+    _resync_withdrawal_purchase_matches(state, now)
 
     for entry in load_seller_pending_verification_log():
         if (
@@ -1275,12 +1368,13 @@ async def maybe_send_scheduled_reports():
 
 
 def _mark_withdrawal_reported(state, trade_id, item_name, sale_price_text, asset_id, sale_time=None,
-                              cost_amount=None, cost_currency=None, cost_source=None):
+                              cost_amount=None, cost_currency=None, cost_source=None, purchase_key=None):
     reported = state.setdefault("reported_withdrawals", {})
     reported[str(trade_id)] = {
         "item_name": item_name,
         "sale_price": sale_price_text,
         "asset_id": str(asset_id) if asset_id is not None else None,
+        "purchase_key": str(purchase_key) if purchase_key is not None else None,
         "reported_at": datetime.now().isoformat(timespec="seconds"),
     }
     _record_withdrawal_ledger(
@@ -1352,7 +1446,9 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
         _save_steam_finance_state(state)
         return
 
-    purchase = state.get("purchases", {}).get(str(asset_id)) if asset_id is not None else None
+    purchase_key, purchase = _find_steam_purchase_for_withdrawal(
+        state, asset_id, item_name=item_name, sale_time=sale_time,
+    )
     matched_buyer = None
     cost_amount = None
     cost_currency = None
@@ -1368,8 +1464,11 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
         lines.append(_tg_field("⏳ Time on sale", on_sale_text))
 
     if purchase:
+        purchase["csfloat_sale_trade_id"] = str(trade_id)
         steam_paid = int(purchase.get("paid") or 0) / 100
         steam_currency = (purchase.get("currency") or "USD").upper()
+        cost_amount = steam_paid
+        cost_currency = steam_currency
         lines.append(_tg_field("🛒 Steam purchase", f"{steam_paid:.2f} {steam_currency}"))
         if amount is not None:
             net = amount * (1 - CSFLOAT_SELL_FEE_PERCENT / 100)
@@ -1389,7 +1488,7 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
         else:
             lines.append(_tg_field("🏷️ Price", sale_price_text))
     else:
-        matched_buyer = _find_csfloat_purchase_for_withdrawal(asset_id)
+        matched_buyer = _find_csfloat_purchase_for_withdrawal(asset_id, item_name=item_name)
         if matched_buyer:
             cost_amount, cost_currency = _parse_price_text(matched_buyer.get("sale_price"))
             cost_currency = (cost_currency or "").upper() or None
@@ -1429,12 +1528,13 @@ async def report_csfloat_withdrawal(trade_id, item_name, sale_price_text, asset_
         "item_name": item_name,
         "sale_price": sale_price_text,
         "asset_id": str(asset_id) if asset_id is not None else None,
+        "purchase_key": str(purchase_key) if purchase_key is not None else None,
         "reported_at": datetime.now().isoformat(timespec="seconds"),
     }
     _record_withdrawal_ledger(
         state, trade_id, item_name, sale_price_text, asset_id, sale_time,
         cost_amount=cost_amount, cost_currency=cost_currency,
-        cost_source="csfloat" if matched_buyer else None,
+        cost_source="csfloat" if matched_buyer else ("steam" if purchase else None),
     )
     if matched_buyer:
         _mark_csfloat_purchase_sold(matched_buyer, trade_id)
@@ -1815,6 +1915,13 @@ async def sync_steam_finance(client: SteamClient) -> bool:
     except (TypeError, ValueError):
         last_sync = None
 
+    resync_required = (
+        int(state.get("finance_resync_version") or 0) < STEAM_FINANCE_RESYNC_VERSION
+    )
+    if resync_required:
+        last_sync = None
+        state.pop("last_sync_at", None)
+
     now = datetime.now()
     # Историю рынка запрашиваем только при первой синхронизации или когда
     # изменился баланс. Так мы не дёргаем Steam без необходимости и не упираемся
@@ -1853,12 +1960,16 @@ async def sync_steam_finance(client: SteamClient) -> bool:
             paid = int(listing.paid_amount or 0) + int(listing.paid_fee or 0)
             if paid <= 0:
                 paid = int(listing.original_price or listing.price or 0)
-            purchases[str(new_asset_id)] = {
+            purchase_entry = {
                 "name": item_name,
                 "paid": paid,
                 "currency": listing.currency.name if listing.currency else wallet_currency,
                 "time": (listing.time_sold or event.time_event).isoformat(timespec="seconds"),
             }
+            existing_purchase = purchases.get(str(new_asset_id))
+            if isinstance(existing_purchase, dict) and existing_purchase.get("csfloat_sale_trade_id"):
+                purchase_entry["csfloat_sale_trade_id"] = existing_purchase["csfloat_sale_trade_id"]
+            purchases[str(new_asset_id)] = purchase_entry
         elif event.type == MarketHistoryEventType.LISTING_SOLD:
             buyer_paid = int(listing.paid_amount or 0) + int(listing.paid_fee or 0)
             buyer_currency = listing.currency.name if listing.currency else wallet_currency
@@ -1980,6 +2091,8 @@ async def sync_steam_finance(client: SteamClient) -> bool:
     _prune_finance_ledger(state, now)
     if history_ok:
         state["last_sync_at"] = now.isoformat(timespec="seconds")
+        if resync_required:
+            state["finance_resync_version"] = STEAM_FINANCE_RESYNC_VERSION
     if need_history and not history_ok:
         state["history_pending"] = True
     elif history_ok:
@@ -3071,8 +3184,9 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                     on_sale_text = _listing_on_sale_text(listing_time, sold_at)
                     if on_sale_text:
                         message_lines.append(_tg_field("⏳ Time on sale", on_sale_text))
-                    details, finance_state, matched_buyer = _steam_purchase_report_lines(
-                        sale_price, asset_id
+                    details, finance_state, matched_buyer, purchase_key = _steam_purchase_report_lines(
+                        sale_price, asset_id, item_name=item_name, sale_time=sold_at,
+                        trade_id=trade_id,
                     )
                     if details:
                         message_lines.extend(details)
@@ -3082,13 +3196,22 @@ async def check_actionable_trades(session, csfloat_api_key, client: SteamGuardMi
                     )
                     cost_amount = None
                     cost_currency = None
+                    cost_source = None
                     if matched_buyer:
                         cost_amount, cost_currency = _parse_price_text(matched_buyer.get("sale_price"))
                         cost_currency = (cost_currency or "").upper() or None
+                        cost_source = "csfloat"
+                    elif purchase_key:
+                        purchase = (finance_state.get("purchases") or {}).get(purchase_key) or {}
+                        steam_paid = int(purchase.get("paid") or 0) / 100
+                        if steam_paid > 0:
+                            cost_amount = steam_paid
+                            cost_currency = (purchase.get("currency") or "USD").upper()
+                            cost_source = "steam"
                     _mark_withdrawal_reported(
                         finance_state, trade_id, item_name, sale_price, asset_id, sale_time,
                         cost_amount=cost_amount, cost_currency=cost_currency,
-                        cost_source="csfloat" if matched_buyer else None,
+                        cost_source=cost_source, purchase_key=purchase_key,
                     )
                     if matched_buyer:
                         _mark_csfloat_purchase_sold(matched_buyer, trade_id)
